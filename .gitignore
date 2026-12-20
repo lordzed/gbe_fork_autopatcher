@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.pdb
+patcher_config.json
+gbe_steam_api64.dll
+ach_icons/

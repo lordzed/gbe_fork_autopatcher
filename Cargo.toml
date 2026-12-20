@@ -1,0 +1,29 @@
+[package]
+name = "gbe_fork_autopatcher"
+version = "0.1.0"
+edition = "2021"
+description = "Windows GUI tool that patches Steam games with the gbe_fork Steam emulator"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.27", default-features = true }
+egui = "0.27"
+egui_extras = { version = "0.27", features = ["image"] }
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.10", features = ["json"] }
+rfd = "0.14"
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+sevenz-rust = "0.6"
+rand = "0.8"
+regex-lite = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
