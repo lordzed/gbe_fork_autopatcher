@@ -7,6 +7,15 @@ This is the Rust implementation of the original Python `patcher.py` autopatcher,
 - GitHub: <https://github.com/lordzed/gbe_fork_autopatcher>
 - GitLab: <https://gitlab.com/lzzed07/gbe_fork_autopatcher>
 
+## Download
+
+Prebuilt Windows x64 binaries are attached to the latest release on both hosts:
+
+- GitHub releases: <https://github.com/lordzed/gbe_fork_autopatcher/releases/latest>
+- GitLab releases: <https://gitlab.com/lzzed07/gbe_fork_autopatcher/-/releases>
+
+Each release ships `gbe_fork_autopatcher.exe` and `gbe_fork_autopatcher-windows-x64.zip`.
+
 ## Features
 
 - Auto-detects all Steam libraries from the Windows registry, including extra library folders from `libraryfolders.vdf`
@@ -65,3 +74,7 @@ Use the restore buttons to put the original DLLs back.
 ## Notes
 
 Use responsibly and only on games/files you own and are allowed to modify.
+
+## License
+
+MIT - see [LICENSE](LICENSE).

@@ -1,0 +1,46 @@
+stages:
+  - build
+  - release
+
+build-windows:
+  stage: build
+  image: rust:bookworm
+  rules:
+    - if: '$CI_COMMIT_TAG'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64 zip
+    - rustup target add x86_64-pc-windows-gnu
+  script:
+    - cargo build --release --target x86_64-pc-windows-gnu
+    - mkdir -p dist
+    - cp target/x86_64-pc-windows-gnu/release/gbe_fork_autopatcher.exe dist/
+    - zip -j gbe_fork_autopatcher-windows-x64.zip dist/gbe_fork_autopatcher.exe
+  artifacts:
+    name: "gbe_fork_autopatcher-$CI_COMMIT_TAG-windows-x64"
+    paths:
+      - dist/gbe_fork_autopatcher.exe
+      - gbe_fork_autopatcher-windows-x64.zip
+    expire_in: never
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  rules:
+    - if: '$CI_COMMIT_TAG'
+  needs:
+    - job: build-windows
+      artifacts: true
+  script:
+    - echo "Creating release $CI_COMMIT_TAG"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    name: "gbe_fork Auto Patcher $CI_COMMIT_TAG"
+    description: "Windows x64 release of gbe_fork Auto Patcher $CI_COMMIT_TAG.\n\nA Windows GUI tool that automatically patches Steam games with the gbe_fork Steam emulator.\n\nDownload the executable or the zip archive from the release assets below."
+    assets:
+      links:
+        - name: "gbe_fork_autopatcher.exe"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/dist/gbe_fork_autopatcher.exe?job=build-windows"
+          link_type: package
+        - name: "gbe_fork_autopatcher-windows-x64.zip"
+          url: "$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/gbe_fork_autopatcher-windows-x64.zip?job=build-windows"
+          link_type: package
