@@ -2,7 +2,10 @@
 
 A Windows GUI tool that automatically patches Steam games with the [gbe_fork](https://github.com/Detanup01/gbe_fork) Steam emulator. It scans your Steam library, detects games, fetches info from the Steam Store and Steam API, generates all required configs, downloads achievement icons, and replaces `steam_api64.dll`, `steam_api.dll`, and `steamclient64.dll` in one click.
 
-Based on [`lordzed/gbe_fork_autopatcher`](https://github.com/lordzed/gbe_fork_autopatcher).
+This is the Rust implementation of the original Python `patcher.py` autopatcher, which it replaces.
+
+- GitHub: <https://github.com/lordzed/gbe_fork_autopatcher>
+- GitLab: <https://gitlab.com/lzzed07/gbe_fork_autopatcher>
 
 ## Features
 
