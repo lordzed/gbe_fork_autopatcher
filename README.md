@@ -38,6 +38,7 @@ Each release ships `gbe_fork_autopatcher.exe` and `gbe_fork_autopatcher-windows-
 ## Project layout
 
 - `src/main.rs` - GUI and background worker
+- `src/lib.rs` - library entry point exposing the core modules
 - `src/model.rs` - data types
 - `src/config.rs` - config load/save
 - `src/steam.rs` - Steam registry/VDF/ACF parsing, store API, achievements

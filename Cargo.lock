@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "gbe_fork_autopatcher"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "eframe",
