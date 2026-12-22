@@ -1,33 +1,34 @@
 use crate::model::Achievement;
+use regex_lite::Regex;
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
-pub fn parse_acf(path: &Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let content = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return out,
-    };
-    // Matches the original: lines of the form  "key" "value"
+/// Parse the `"key" "value"` lines of a Valve key-values file. Keys are
+/// lowercased; repeated keys (as in `libraryfolders.vdf`) are preserved.
+fn parse_acf_pairs(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if !line.starts_with('"') {
             continue;
         }
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut in_quote = false;
         for ch in line.chars() {
             match ch {
                 '"' => {
                     if in_quote {
-                        parts.push(cur.clone());
-                        cur.clear();
+                        parts.push(std::mem::take(&mut cur));
                         in_quote = false;
                     } else {
                         in_quote = true;
@@ -38,22 +39,27 @@ pub fn parse_acf(path: &Path) -> HashMap<String, String> {
             }
         }
         if parts.len() >= 2 {
-            out.insert(parts[0].to_lowercase(), parts[1].clone());
+            out.push((parts[0].to_lowercase(), std::mem::take(&mut parts[1])));
         }
     }
     out
 }
 
+pub fn parse_acf(path: &Path) -> HashMap<String, String> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    parse_acf_pairs(&content).into_iter().collect()
+}
+
 pub fn build_acf_map(common_path: &Path) -> HashMap<String, (String, String)> {
     // common_path is .../steamapps/common; manifests live in .../steamapps/
     let mut map = HashMap::new();
-    let steamapps = match common_path.parent() {
-        Some(p) => p,
-        None => return map,
+    let Some(steamapps) = common_path.parent() else {
+        return map;
     };
-    let entries = match fs::read_dir(steamapps) {
-        Ok(e) => e,
-        Err(_) => return map,
+    let Ok(entries) = fs::read_dir(steamapps) else {
+        return map;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -88,7 +94,7 @@ pub fn normalize_library_path(path: &Path) -> PathBuf {
 /// Supports one or several library paths separated by `;` or newlines.
 pub fn resolve_library_paths(raw: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for part in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
+    for part in raw.split([';', '\n', '\r']) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
@@ -124,10 +130,7 @@ pub fn find_steam_libraries() -> Vec<PathBuf> {
         use winreg::RegKey;
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let mut install_paths: Vec<String> = Vec::new();
-        for subkey in [
-            r"SOFTWARE\WOW6432Node\Valve\Steam",
-            r"SOFTWARE\Valve\Steam",
-        ] {
+        for subkey in [r"SOFTWARE\WOW6432Node\Valve\Steam", r"SOFTWARE\Valve\Steam"] {
             if let Ok(key) = hklm.open_subkey(subkey) {
                 if let Ok(p) = key.get_value::<String, _>("InstallPath") {
                     if !install_paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
@@ -139,19 +142,12 @@ pub fn find_steam_libraries() -> Vec<PathBuf> {
         for install_path in install_paths {
             let steamapps = PathBuf::from(&install_path).join("steamapps");
             let vdf = steamapps.join("libraryfolders.vdf");
-            if vdf.is_file() {
-                if let Ok(text) = fs::read_to_string(&vdf) {
-                    for line in text.lines() {
-                        if line.to_lowercase().contains("\"path\"") {
-                            let parts: Vec<&str> = line.split('"').collect();
-                            if parts.len() >= 4 {
-                                let raw_path = parts[3].replace("\\\\", "\\");
-                                let p = PathBuf::from(raw_path)
-                                    .join("steamapps")
-                                    .join("common");
-                                add_common(p);
-                            }
-                        }
+            if let Ok(text) = fs::read_to_string(&vdf) {
+                for (key, value) in parse_acf_pairs(&text) {
+                    if key == "path" {
+                        let raw_path = value.replace("\\\\", "\\");
+                        let p = PathBuf::from(raw_path).join("steamapps").join("common");
+                        add_common(p);
                     }
                 }
             }
@@ -161,23 +157,28 @@ pub fn find_steam_libraries() -> Vec<PathBuf> {
     paths
 }
 
+static RE_BRACKETS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)[\(\[]\s*(steamrip|fitgirl|repack|codex|skidrow|cpy|plaza|ali213|tenoke|goldberg|elamigos|gog|darksiders|razor1911|darkzer0|dodi|v\.?\d[\d\.]*[a-z0-9\.\-]*|build\.?\d+|update\.?\d+|b\d{4,}|\d{4,}|early\.access|online\.fix|multi\d*|dlc[^)\]]*)[^)\]]*[\)\]]",
+    )
+    .expect("valid static regex")
+});
+static RE_TRAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*[-_]\s*(v|ver|build|update)\s*[\d\.]+.*$").expect("valid static regex")
+});
+static RE_SPACES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s{2,}").expect("valid static regex"));
+
 pub fn clean_game_name(folder_name: &str) -> String {
     // Port of the original tag stripper.
     let mut name = folder_name.to_string();
-    let re_brackets = regex_lite::Regex::new(
-        r"(?i)[\(\[]\s*(steamrip|fitgirl|repack|codex|skidrow|cpy|plaza|ali213|tenoke|goldberg|elamigos|gog|darksiders|razor1911|darkzer0|dodi|v\.?\d[\d\.]*[a-z0-9\.\-]*|build\.?\d+|update\.?\d+|b\d{4,}|\d{4,}|early\.access|online\.fix|multi\d*|dlc[^)\]]*)[^)\]]*[\)\]]",
-    )
-    .unwrap();
-    name = re_brackets.replace_all(&name, "").to_string();
-    let re_trail =
-        regex_lite::Regex::new(r"(?i)\s*[-_]\s*(v|ver|build|update)\s*[\d\.]+.*$").unwrap();
-    name = re_trail.replace(&name, "").to_string();
+    name = RE_BRACKETS.replace_all(&name, "").into_owned();
+    name = RE_TRAIL.replace(&name, "").into_owned();
     name = name.replace('_', " ");
-    let re_spaces = regex_lite::Regex::new(r"\s{2,}").unwrap();
-    name = re_spaces
+    name = RE_SPACES
         .replace_all(&name, " ")
         .trim()
-        .trim_matches(|c| c == '-' || c == '.' || c == ' ')
+        .trim_matches(&['-', '.', ' '][..])
         .to_string();
     name
 }
@@ -188,28 +189,52 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
         .set("Accept-Language", "en-US,en;q=0.9")
         .timeout(Duration::from_secs(15))
         .call()
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    let capacity = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    // Cap the preallocation so a bogus header cannot reserve huge memory.
+    let mut bytes = Vec::with_capacity(capacity.min(64 * 1024 * 1024));
     resp.into_reader()
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("read response from {url}: {e}"))?;
     Ok(bytes)
 }
 
 fn http_get_json(url: &str) -> Result<Value, String> {
     let bytes = http_get(url)?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
-pub fn fetch_steam_info(appid: &str) -> Result<(String, Vec<(String, String)>), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteamInfoError {
+    NoData,
+    Request(String),
+}
+
+impl fmt::Display for SteamInfoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoData => write!(f, "no data returned by the Steam API"),
+            Self::Request(e) => write!(f, "steam API request failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SteamInfoError {}
+
+pub fn fetch_steam_info(appid: &str) -> Result<(String, Vec<(String, String)>), SteamInfoError> {
     let url = format!(
         "https://store.steampowered.com/api/appdetails?appids={}&l=english",
         appid
     );
-    let data = http_get_json(&url)?;
-    let entry = &data[appid];
+    let data = http_get_json(&url).map_err(SteamInfoError::Request)?;
+    let Some(entry) = data.get(appid) else {
+        return Err(SteamInfoError::NoData);
+    };
     if entry.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("Steam API returned no data.".to_string());
+        return Err(SteamInfoError::NoData);
     }
     let info = &entry["data"];
     let game_name = info
@@ -221,9 +246,9 @@ pub fn fetch_steam_info(appid: &str) -> Result<(String, Vec<(String, String)>), 
     if let Some(arr) = info.get("dlc").and_then(|v| v.as_array()) {
         for dlc_id in arr {
             if let Some(id) = dlc_id.as_u64() {
-                dlcs.push((id.to_string(), format!("DLC_{}", id)));
+                dlcs.push((id.to_string(), format!("DLC_{id}")));
             } else if let Some(id) = dlc_id.as_str() {
-                dlcs.push((id.to_string(), format!("DLC_{}", id)));
+                dlcs.push((id.to_string(), format!("DLC_{id}")));
             }
         }
     }
@@ -231,26 +256,22 @@ pub fn fetch_steam_info(appid: &str) -> Result<(String, Vec<(String, String)>), 
 }
 
 pub fn fetch_dlc_names(dlc_ids: &[String]) -> HashMap<String, String> {
-    let mut names = HashMap::new();
+    let mut names = HashMap::with_capacity(dlc_ids.len());
     for dlc_id in dlc_ids {
         let url = format!(
             "https://store.steampowered.com/api/appdetails?appids={}&l=english",
             dlc_id
         );
         let name = match http_get_json(&url) {
-            Ok(data) => {
-                let entry = &data[dlc_id];
-                if entry.get("success").and_then(|v| v.as_bool()) == Some(true) {
-                    entry["data"]
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&format!("DLC_{}", dlc_id))
-                        .to_string()
-                } else {
-                    format!("DLC_{}", dlc_id)
-                }
-            }
-            Err(_) => format!("DLC_{}", dlc_id),
+            Ok(data) => data
+                .get(dlc_id)
+                .filter(|entry| entry.get("success").and_then(|v| v.as_bool()) == Some(true))
+                .and_then(|entry| entry.get("data"))
+                .and_then(|info| info.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("DLC_{dlc_id}")),
+            Err(_) => format!("DLC_{dlc_id}"),
         };
         names.insert(dlc_id.clone(), name);
         thread::sleep(Duration::from_millis(300));
@@ -283,20 +304,65 @@ fn name_tokens(norm: &str) -> Vec<&str> {
 
 // Words that usually mean the store result is not the base game itself.
 const JUNK_TOKENS: &[&str] = &[
-    "soundtrack", "ost", "music", "dlc", "demo", "playtest", "beta", "alpha",
-    "pack", "bundle", "artbook", "redmod", "toolkit", "sdk", "server",
-    "dedicated", "bonus", "upgrade", "expansion", "season", "pass",
-    "collector", "collectors", "premium", "starter", "skins", "skin",
-    "outfits", "outfit", "audiobook", "companion", "mod", "mods",
-    "redkit", "kit", "creator", "launcher", "software", "video",
-    "benchmark", "tool", "editor", "prologue",
+    "soundtrack",
+    "ost",
+    "music",
+    "dlc",
+    "demo",
+    "playtest",
+    "beta",
+    "alpha",
+    "pack",
+    "bundle",
+    "artbook",
+    "redmod",
+    "toolkit",
+    "sdk",
+    "server",
+    "dedicated",
+    "bonus",
+    "upgrade",
+    "expansion",
+    "season",
+    "pass",
+    "collector",
+    "collectors",
+    "premium",
+    "starter",
+    "skins",
+    "skin",
+    "outfits",
+    "outfit",
+    "audiobook",
+    "companion",
+    "mod",
+    "mods",
+    "redkit",
+    "kit",
+    "creator",
+    "launcher",
+    "software",
+    "video",
+    "benchmark",
+    "tool",
+    "editor",
+    "prologue",
 ];
 
 // Edition / re-release suffixes are still valid base-game entries, so they
 // should not be penalized as heavily as soundtrack/DLC listings.
 const EDITION_TOKENS: &[&str] = &[
-    "edition", "complete", "remastered", "remaster", "deluxe", "goty",
-    "definitive", "ultimate", "gold", "enhanced", "classic",
+    "edition",
+    "complete",
+    "remastered",
+    "remaster",
+    "deluxe",
+    "goty",
+    "definitive",
+    "ultimate",
+    "gold",
+    "enhanced",
+    "classic",
 ];
 
 fn split_camel_case(s: &str) -> String {
@@ -305,8 +371,7 @@ fn split_camel_case(s: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         if i > 0
             && c.is_uppercase()
-            && (chars[i - 1].is_lowercase()
-                || (i + 1 < chars.len() && chars[i + 1].is_lowercase()))
+            && (chars[i - 1].is_lowercase() || (i + 1 < chars.len() && chars[i + 1].is_lowercase()))
         {
             out.push(' ');
         }
@@ -342,12 +407,10 @@ fn storesearch_items(query: &str) -> Result<Vec<(String, String)>, String> {
         url_encode(query)
     );
     let data = http_get_json(&url)?;
-    let items = data
-        .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut out = Vec::new();
+    let Some(items) = data.get("items").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
         let id = match item.get("id") {
             Some(Value::Number(n)) => n.to_string(),
@@ -408,13 +471,14 @@ fn score_candidate(query_norm: &str, cand_name: &str, relevance_idx: usize) -> O
     let c_tokens = name_tokens(&cand_norm);
     let q_len = q_tokens.len().max(1);
     let matched = q_tokens.iter().filter(|t| c_tokens.contains(t)).count();
-    let contains_compact =
-        compact_q.len() >= 4 && compact_c.contains(compact_q.as_str());
+    let contains_compact = compact_q.len() >= 4 && compact_c.contains(compact_q.as_str());
     if matched < q_len && !contains_compact {
         return None;
     }
 
-    let mut score: i32 = (matched as i32 * 100) / q_len as i32;
+    let matched_i = i32::try_from(matched).unwrap_or(i32::MAX);
+    let q_len_i = i32::try_from(q_len).unwrap_or(i32::MAX);
+    let mut score: i32 = matched_i.saturating_mul(100) / q_len_i;
     if matched == q_len {
         score += 60;
     }
@@ -438,7 +502,8 @@ fn score_candidate(query_norm: &str, cand_name: &str, relevance_idx: usize) -> O
         }
     }
     // Steam's own relevance order breaks ties between similar titles.
-    score += 25i32.saturating_sub(relevance_idx as i32);
+    let relevance = i32::try_from(relevance_idx).unwrap_or(i32::MAX);
+    score += 25i32.saturating_sub(relevance);
     Some(score)
 }
 
@@ -454,7 +519,7 @@ fn rank_query(query: &str) -> Result<Vec<(String, String, i32)>, String> {
             ranked.push((id.clone(), name.clone(), score));
         }
     }
-    ranked.sort_by(|a, b| b.2.cmp(&a.2));
+    ranked.sort_by_key(|item| Reverse(item.2));
     Ok(ranked)
 }
 
@@ -504,7 +569,7 @@ pub fn search_steam_appid(query: &str) -> Result<(String, String), String> {
             Some(_) => continue, // dlc / music / demo / unavailable -> skip
             None => {
                 // Store details endpoint unreachable: fall back to search result.
-                return Ok((id.clone(), store_name.clone()))
+                return Ok((id.clone(), store_name.clone()));
             }
         }
     }
@@ -512,17 +577,450 @@ pub fn search_steam_appid(query: &str) -> Result<(String, String), String> {
 }
 
 fn url_encode(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
             b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{:02X}", b)),
+            _ => write!(out, "%{b:02X}").expect("writing to a String cannot fail"),
         }
     }
     out
+}
+
+// ---------- Achievements ----------
+
+pub fn gse_saves_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("GSE Saves");
+    }
+    PathBuf::from("GSE Saves")
+}
+
+pub fn ach_save_file(appid: &str) -> PathBuf {
+    gse_saves_path()
+        .join(appid)
+        .join("stats")
+        .join("achievements.json")
+}
+
+pub fn read_unlocked_achievements(appid: &str) -> Result<HashMap<String, Value>, String> {
+    let path = ach_save_file(appid);
+    let data = match fs::read_to_string(&path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&data).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+pub fn write_unlocked_achievements(
+    appid: &str,
+    state: &HashMap<String, Value>,
+) -> Result<(), String> {
+    let path = ach_save_file(appid);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create save folder {}: {e}", parent.display()))?;
+    }
+    // Never destroy an unreadable existing save: keep a backup before replacing it.
+    if let Ok(existing) = fs::read_to_string(&path) {
+        if serde_json::from_str::<Value>(&existing).is_err() {
+            let backup = path.with_extension("json.bak");
+            fs::copy(&path, &backup)
+                .map_err(|e| format!("back up corrupt save to {}: {e}", backup.display()))?;
+        }
+    }
+    let data = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("serialize achievements state: {e}"))?;
+    fs::write(&path, data).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn make_entry(
+    name: &str,
+    display: &str,
+    desc: &str,
+    hidden: &str,
+    icon: &str,
+    icongray: &str,
+) -> Achievement {
+    let display_name = if display.is_empty() { name } else { display };
+    let gray = if icongray.is_empty() { icon } else { icongray };
+    Achievement {
+        name: name.to_string(),
+        display_name: display_name.to_string(),
+        description: desc.to_string(),
+        hidden: hidden.to_string(),
+        icon: icon.to_string(),
+        icongray: gray.to_string(),
+    }
+}
+
+fn fetch_schema_api(appid: &str, api_key: &str) -> Vec<Achievement> {
+    let url = format!(
+        "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key={}&appid={}&l=english&format=json",
+        api_key, appid
+    );
+    let Ok(data) = http_get_json(&url) else {
+        return Vec::new();
+    };
+    let achs = data
+        .get("game")
+        .and_then(|g| g.get("availableGameStats"))
+        .and_then(|s| s.get("achievements"))
+        .and_then(|a| a.as_array());
+    let Some(arr) = achs else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for a in arr {
+        let name = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let hidden = match a.get("hidden") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => "0".to_string(),
+        };
+        out.push(make_entry(
+            &name,
+            a.get("displayName").and_then(|v| v.as_str()).unwrap_or(""),
+            a.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+            &hidden,
+            a.get("icon").and_then(|v| v.as_str()).unwrap_or(""),
+            a.get("icongray").and_then(|v| v.as_str()).unwrap_or(""),
+        ));
+    }
+    out
+}
+
+static RE_HOVER_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)<div[^>]+class="[^"]*achievement_list_achievement[^"]*"[^>]*>(.*?)</div\s*>\s*</div\s*>"#,
+    )
+    .expect("valid static regex")
+});
+static RE_HOVER_IMG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<img[^>]+src="([^"]+)""#).expect("valid static regex"));
+static RE_HOVER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)class="[^"]*achievement_name[^"]*"[^>]*>\s*(.*?)\s*<"#)
+        .expect("valid static regex")
+});
+static RE_HOVER_DESC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)class="[^"]*achievement_description[^"]*"[^>]*>\s*(.*?)\s*<"#)
+        .expect("valid static regex")
+});
+static RE_TAGS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("valid static regex"));
+
+fn fetch_hover_content(appid: &str) -> Vec<Achievement> {
+    let url = format!(
+        "https://store.steampowered.com/apphovercontent/{}/achievements",
+        appid
+    );
+    let Ok(bytes) = http_get(&url) else {
+        return Vec::new();
+    };
+    let html = String::from_utf8_lossy(&bytes);
+
+    let mut out = Vec::new();
+    for cap in RE_HOVER_BLOCK.captures_iter(&html) {
+        let chunk = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let icon = RE_HOVER_IMG
+            .captures(chunk)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .unwrap_or_default();
+        let disp_raw = RE_HOVER_NAME
+            .captures(chunk)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let desc_raw = RE_HOVER_DESC
+            .captures(chunk)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let disp = RE_TAGS.replace_all(disp_raw, "").trim().to_string();
+        let desc = RE_TAGS.replace_all(desc_raw, "").trim().to_string();
+        if !disp.is_empty() {
+            // No API name in this source, so use the display name as the name.
+            out.push(make_entry(&disp, &disp, &desc, "0", &icon, ""));
+        }
+    }
+    out
+}
+
+fn fetch_global_names(appid: &str, api_key: &str) -> Vec<Achievement> {
+    let url = format!(
+        "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?key={}&gameid={}&format=json",
+        api_key, appid
+    );
+    let Ok(data) = http_get_json(&url) else {
+        return Vec::new();
+    };
+    let entries = data
+        .get("achievementpercentages")
+        .and_then(|a| a.get("achievements"))
+        .and_then(|v| v.as_array());
+    let Some(arr) = entries else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for e in arr {
+        if let Some(name) = e.get("name").and_then(|v| v.as_str()) {
+            out.push(make_entry(name, "", "", "0", "", ""));
+        }
+    }
+    out
+}
+
+/// Fill gaps in the API schema with entries scraped from the store hover
+/// endpoint, matching achievements by name (not by position, so a differently
+/// ordered scrape can never attach the wrong icon or description).
+fn merge_schema_with_hover(
+    mut schema_a: Vec<Achievement>,
+    schema_b: &[Achievement],
+) -> Vec<Achievement> {
+    let mut by_name: HashMap<String, &Achievement> = HashMap::with_capacity(schema_b.len());
+    for eb in schema_b {
+        let key = normalize_name(&eb.name);
+        if !key.is_empty() {
+            by_name.entry(key).or_insert(eb);
+        }
+    }
+    for ea in &mut schema_a {
+        let key_display = normalize_name(&ea.display_name);
+        let key_name = normalize_name(&ea.name);
+        let Some(eb) = by_name
+            .get(&key_display)
+            .or_else(|| by_name.get(&key_name))
+            .copied()
+        else {
+            continue;
+        };
+        if (ea.display_name.is_empty() || ea.display_name == ea.name) && !eb.display_name.is_empty()
+        {
+            ea.display_name = eb.display_name.clone();
+        }
+        if ea.description.is_empty() {
+            ea.description = eb.description.clone();
+        }
+        if ea.icon.is_empty() {
+            ea.icon = eb.icon.clone();
+        }
+        if ea.icongray.is_empty() {
+            ea.icongray = eb.icongray.clone();
+        }
+    }
+    schema_a
+}
+
+pub fn fetch_achievements_schema(appid: &str, api_key: &str) -> Vec<Achievement> {
+    // Source A and B run in parallel, exactly like the original.
+    let (schema_a, schema_b) = thread::scope(|s| {
+        let handle_b = s.spawn(|| fetch_hover_content(appid));
+        let a = fetch_schema_api(appid, api_key);
+        // A panicking worker is treated as an empty hover result.
+        let b = handle_b.join().unwrap_or_default();
+        (a, b)
+    });
+
+    if !schema_a.is_empty() {
+        return merge_schema_with_hover(schema_a, &schema_b);
+    }
+
+    if !schema_b.is_empty() {
+        return schema_b;
+    }
+
+    fetch_global_names(appid, api_key)
+}
+
+/// Old Steam API schema responses point icons at
+/// `https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/<app>/<file>`,
+/// which now returns 404. The same file is served by the current asset CDN at
+/// `https://shared.fastly.steamstatic.com/community_assets/images/apps/<app>/<file>`.
+fn rewrite_legacy_icon_url(url: &str) -> Option<String> {
+    const LEGACY: &str = "/steamcommunity/public/images/apps/";
+    const CURRENT: &str = "/community_assets/images/apps/";
+    let rest = if let Some(pos) = url.find(LEGACY) {
+        url.get(pos + LEGACY.len()..)?
+    } else {
+        let pos = url.find(CURRENT)?;
+        url.get(pos + CURRENT.len()..)?
+    };
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://shared.fastly.steamstatic.com/community_assets/images/apps/{path}"
+    ))
+}
+
+fn icon_url_candidates(url: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(new_url) = rewrite_legacy_icon_url(url) {
+        if !out.contains(&new_url) {
+            out.push(new_url.clone());
+        }
+        // Mirror host in case one of the two Steamstatic CDNs is blocked.
+        let alt = if let Some(rest) = new_url.strip_prefix("https://shared.fastly.steamstatic.com")
+        {
+            format!("https://shared.akamai.steamstatic.com{rest}")
+        } else if let Some(rest) = new_url.strip_prefix("https://shared.akamai.steamstatic.com") {
+            format!("https://shared.fastly.steamstatic.com{rest}")
+        } else {
+            String::new()
+        };
+        if !alt.is_empty() && !out.contains(&alt) {
+            out.push(alt);
+        }
+    }
+    if !out.iter().any(|u| u == url) {
+        out.push(url.to_string());
+    }
+    out
+}
+
+fn looks_like_image(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    // Reject HTML error pages that some CDN edges return with HTTP 200.
+    if data[0] == b'<' {
+        return false;
+    }
+    data.starts_with(&[0xFF, 0xD8]) // JPEG
+        || data.starts_with(&[0x89, b'P', b'N', b'G']) // PNG
+        || data.starts_with(b"GIF8")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+}
+
+fn existing_image_is_valid(path: &Path) -> bool {
+    match fs::read(path) {
+        Ok(data) => looks_like_image(&data),
+        Err(_) => false,
+    }
+}
+
+pub fn download_achievement_images<F>(schema: &mut [Achievement], images_dir: &Path, mut log: F)
+where
+    F: FnMut(String),
+{
+    if let Err(e) = fs::create_dir_all(images_dir) {
+        log(format!(
+            "  [img] cannot create {}: {}",
+            images_dir.display(),
+            e
+        ));
+        return;
+    }
+    let total = schema.len();
+    let mut done = 0usize;
+    let mut errors = 0usize;
+    for entry in schema.iter_mut() {
+        let api_name = entry.name.trim().to_string();
+        if api_name.is_empty() {
+            continue;
+        }
+        for (field, suffix) in [("icon", ""), ("icongray", "_gray")] {
+            let url = match field {
+                "icon" => entry.icon.clone(),
+                _ => entry.icongray.clone(),
+            };
+            if url.is_empty() || !url.starts_with("http") {
+                continue;
+            }
+            let ext = if url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&url)
+                .to_lowercase()
+                .ends_with(".png")
+            {
+                ".png"
+            } else {
+                ".jpg"
+            };
+            let filename = format!("{api_name}{suffix}{ext}");
+            let local_abs = images_dir.join(&filename);
+            // Relative to steam_settings/; the original uses os.path.join on Windows.
+            let local_rel = format!("images\\{filename}");
+            if local_abs.is_file() && !existing_image_is_valid(&local_abs) {
+                // A previous failed/HTML download left a broken file behind.
+                if let Err(e) = fs::remove_file(&local_abs) {
+                    errors += 1;
+                    log(format!(
+                        "  [img] failed to remove broken {}: {}",
+                        local_abs.display(),
+                        e
+                    ));
+                    continue;
+                }
+            }
+            if !local_abs.is_file() {
+                let mut downloaded: Option<Vec<u8>> = None;
+                let mut last_err = String::new();
+                for candidate in icon_url_candidates(&url) {
+                    match http_get(&candidate) {
+                        Ok(data) if looks_like_image(&data) => {
+                            downloaded = Some(data);
+                            break;
+                        }
+                        Ok(_) => {
+                            last_err = format!("{candidate}: not an image");
+                        }
+                        Err(e) => {
+                            last_err = format!("{candidate}: {e}");
+                        }
+                    }
+                }
+                match downloaded {
+                    Some(data) => {
+                        if let Err(e) = fs::write(&local_abs, data) {
+                            errors += 1;
+                            log(format!("  [img] failed {}: {}", filename, e));
+                            continue;
+                        }
+                    }
+                    None => {
+                        errors += 1;
+                        if last_err.is_empty() {
+                            last_err = format!("{url}: download failed");
+                        }
+                        log(format!("  [img] failed {}: {}", filename, last_err));
+                        continue;
+                    }
+                }
+            }
+            match field {
+                "icon" => entry.icon = local_rel,
+                _ => entry.icongray = local_rel,
+            }
+        }
+        done += 1;
+        if done.is_multiple_of(10) {
+            log(format!("  [img] {done}/{total} icons downloaded..."));
+        }
+    }
+    log(format!("  [img] done - {done} processed, {errors} errors"));
+}
+
+pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    http_get(url)
 }
 
 #[cfg(test)]
@@ -539,7 +1037,10 @@ mod tests {
             normalize_name("Sid Meier's Civilization® VI"),
             "sid meier s civilization vi"
         );
-        assert_eq!(normalize_name("The Witcher 3: Wild Hunt"), "the witcher 3 wild hunt");
+        assert_eq!(
+            normalize_name("The Witcher 3: Wild Hunt"),
+            "the witcher 3 wild hunt"
+        );
     }
 
     #[test]
@@ -554,7 +1055,8 @@ mod tests {
 
         // A title that merely contains the words ranks below the exact game.
         let exact = score_candidate("until dawn", "Until Dawn", 0).unwrap();
-        let other = score_candidate("until dawn", "Ghost Master: Resurrection | Until Dawn", 1).unwrap();
+        let other =
+            score_candidate("until dawn", "Ghost Master: Resurrection | Until Dawn", 1).unwrap();
         assert!(other < exact);
 
         // Sequels / extras rank below the base game.
@@ -572,6 +1074,82 @@ mod tests {
             3
         )
         .is_none());
+    }
+
+    #[test]
+    fn vdf_pairs_keep_every_library_path() {
+        let vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+	}
+	"2"
+	{
+		"path"		"E:\\Games\\Steam"
+	}
+}
+"#;
+        let paths: Vec<String> = parse_acf_pairs(vdf)
+            .into_iter()
+            .filter(|(k, _)| k == "path")
+            .map(|(_, v)| v.replace("\\\\", "\\"))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                r"C:\Program Files (x86)\Steam",
+                r"D:\SteamLibrary",
+                r"E:\Games\Steam"
+            ]
+        );
+    }
+
+    #[test]
+    fn hover_schema_is_merged_by_name_not_position() {
+        let api = vec![
+            make_entry(
+                "ACH_A",
+                "Alpha",
+                "",
+                "0",
+                "https://api/a.jpg",
+                "https://api/a_gray.jpg",
+            ),
+            make_entry(
+                "ACH_B",
+                "Beta",
+                "",
+                "0",
+                "https://api/b.jpg",
+                "https://api/b_gray.jpg",
+            ),
+        ];
+        // Deliberately reordered and missing description/icon for one entry.
+        let hover = vec![
+            make_entry("Beta", "Beta", "beta desc", "0", "https://hover/b.jpg", ""),
+            make_entry(
+                "Alpha",
+                "Alpha",
+                "alpha desc",
+                "0",
+                "https://hover/a.jpg",
+                "",
+            ),
+        ];
+        let merged = merge_schema_with_hover(api, &hover);
+        assert_eq!(merged[0].name, "ACH_A");
+        assert_eq!(merged[0].description, "alpha desc");
+        assert_eq!(merged[0].icon, "https://api/a.jpg");
+        assert_eq!(merged[0].icongray, "https://api/a_gray.jpg");
+        assert_eq!(merged[1].name, "ACH_B");
+        assert_eq!(merged[1].description, "beta desc");
+        assert_eq!(merged[1].icon, "https://api/b.jpg");
     }
 
     #[test]
@@ -637,10 +1215,13 @@ mod tests {
             .any(|u| u.starts_with("https://shared.akamai.steamstatic.com/community_assets/")));
         assert_eq!(candidates.last().map(String::as_str), Some(old));
 
-        let already_new = "https://shared.akamai.steamstatic.com/community_assets/images/apps/3017860/abc.png";
+        let already_new =
+            "https://shared.akamai.steamstatic.com/community_assets/images/apps/3017860/abc.png";
         let rewritten = icon_url_candidates(already_new);
         assert!(rewritten[0].starts_with("https://shared.fastly.steamstatic.com/community_assets/"));
-        assert!(!rewritten.iter().any(|u| u.contains("/steamcommunity/public/images/")));
+        assert!(!rewritten
+            .iter()
+            .any(|u| u.contains("/steamcommunity/public/images/")));
 
         let other = "https://example.com/icon.jpg";
         assert_eq!(icon_url_candidates(other), vec![other.to_string()]);
@@ -666,396 +1247,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut logs = Vec::new();
         download_achievement_images(&mut schema, &dir, |m| logs.push(m));
-        eprintln!("{:?}", logs);
+        eprintln!("{logs:?}");
         assert_eq!(schema[0].icon, "images\\NEW_ACHIEVEMENT_2_3.jpg");
         assert_eq!(schema[0].icongray, "images\\NEW_ACHIEVEMENT_2_3_gray.jpg");
         assert!(dir.join("NEW_ACHIEVEMENT_2_3.jpg").is_file());
         assert!(dir.join("NEW_ACHIEVEMENT_2_3_gray.jpg").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
-}
-
-// ---------- Achievements ----------
-
-pub fn gse_saves_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("GSE Saves");
-    }
-    PathBuf::from("GSE Saves")
-}
-
-pub fn ach_save_file(appid: &str) -> PathBuf {
-    gse_saves_path()
-        .join(appid)
-        .join("stats")
-        .join("achievements.json")
-}
-
-pub fn read_unlocked_achievements(appid: &str) -> HashMap<String, Value> {
-    let path = ach_save_file(appid);
-    let Ok(data) = fs::read_to_string(&path) else {
-        return HashMap::new();
-    };
-    serde_json::from_str(&data).unwrap_or_default()
-}
-
-pub fn write_unlocked_achievements(
-    appid: &str,
-    state: &HashMap<String, Value>,
-) -> Result<(), String> {
-    let path = ach_save_file(appid);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let data = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(path, data).map_err(|e| e.to_string())
-}
-
-fn make_entry(
-    name: &str,
-    display: &str,
-    desc: &str,
-    hidden: &str,
-    icon: &str,
-    icongray: &str,
-) -> Achievement {
-    let display_name = if display.is_empty() { name } else { display };
-    let gray = if icongray.is_empty() { icon } else { icongray };
-    Achievement {
-        name: name.to_string(),
-        display_name: display_name.to_string(),
-        description: desc.to_string(),
-        hidden: hidden.to_string(),
-        icon: icon.to_string(),
-        icongray: gray.to_string(),
-    }
-}
-
-fn fetch_schema_api(appid: &str, api_key: &str) -> Vec<Achievement> {
-    let url = format!(
-        "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key={}&appid={}&l=english&format=json",
-        api_key, appid
-    );
-    let Ok(data) = http_get_json(&url) else {
-        return Vec::new();
-    };
-    let achs = data
-        .get("game")
-        .and_then(|g| g.get("availableGameStats"))
-        .and_then(|s| s.get("achievements"))
-        .and_then(|a| a.as_array());
-    let Some(arr) = achs else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for a in arr {
-        let name = a
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let hidden = match a.get("hidden") {
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::String(s)) => s.clone(),
-            _ => "0".to_string(),
-        };
-        out.push(make_entry(
-            &name,
-            a.get("displayName").and_then(|v| v.as_str()).unwrap_or(""),
-            a.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-            &hidden,
-            a.get("icon").and_then(|v| v.as_str()).unwrap_or(""),
-            a.get("icongray").and_then(|v| v.as_str()).unwrap_or(""),
-        ));
-    }
-    out
-}
-
-fn fetch_hover_content(appid: &str) -> Vec<Achievement> {
-    let url = format!(
-        "https://store.steampowered.com/apphovercontent/{}/achievements",
-        appid
-    );
-    let Ok(bytes) = http_get(&url) else {
-        return Vec::new();
-    };
-    let html = String::from_utf8_lossy(&bytes).to_string();
-
-    let block_re = regex_lite::Regex::new(
-        r#"(?is)<div[^>]+class="[^"]*achievement_list_achievement[^"]*"[^>]*>(.*?)</div\s*>\s*</div\s*>"#,
-    )
-    .unwrap();
-    let img_re = regex_lite::Regex::new(r#"(?is)<img[^>]+src="([^"]+)""#).unwrap();
-    let name_re =
-        regex_lite::Regex::new(r#"(?is)class="[^"]*achievement_name[^"]*"[^>]*>\s*(.*?)\s*<"#)
-            .unwrap();
-    let desc_re =
-        regex_lite::Regex::new(r#"(?is)class="[^"]*achievement_description[^"]*"[^>]*>\s*(.*?)\s*<"#)
-            .unwrap();
-    let tag_re = regex_lite::Regex::new(r"(?is)<[^>]+>").unwrap();
-
-    let mut out = Vec::new();
-    for cap in block_re.captures_iter(&html) {
-        let chunk = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let icon = img_re
-            .captures(chunk)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .unwrap_or_default();
-        let disp_raw = name_re
-            .captures(chunk)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        let desc_raw = desc_re
-            .captures(chunk)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        let disp = tag_re.replace_all(disp_raw, "").trim().to_string();
-        let desc = tag_re.replace_all(desc_raw, "").trim().to_string();
-        if !disp.is_empty() {
-            // No API name in this source, so use the display name as the name.
-            out.push(make_entry(&disp, &disp, &desc, "0", &icon, ""));
-        }
-    }
-    out
-}
-
-fn fetch_global_names(appid: &str, api_key: &str) -> Vec<Achievement> {
-    let url = format!(
-        "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?key={}&gameid={}&format=json",
-        api_key, appid
-    );
-    let Ok(data) = http_get_json(&url) else {
-        return Vec::new();
-    };
-    let entries = data
-        .get("achievementpercentages")
-        .and_then(|a| a.get("achievements"))
-        .and_then(|v| v.as_array());
-    let Some(arr) = entries else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for e in arr {
-        if let Some(name) = e.get("name").and_then(|v| v.as_str()) {
-            out.push(make_entry(name, "", "", "0", "", ""));
-        }
-    }
-    out
-}
-
-pub fn fetch_achievements_schema(appid: &str, api_key: &str) -> Vec<Achievement> {
-    // Source A and B run in parallel, exactly like the original.
-    let (schema_a, schema_b) = thread::scope(|s| {
-        let handle_b = s.spawn(|| fetch_hover_content(appid));
-        let a = fetch_schema_api(appid, api_key);
-        let b = handle_b.join().unwrap_or_default();
-        (a, b)
-    });
-
-    if !schema_a.is_empty() {
-        let mut out = schema_a;
-        // Fill any gaps in A using B, matched by position.
-        if !schema_b.is_empty() {
-            for (ea, eb) in out.iter_mut().zip(schema_b.iter()) {
-                if ea.display_name.is_empty() || ea.display_name == ea.name {
-                    if !eb.display_name.is_empty() {
-                        ea.display_name = eb.display_name.clone();
-                    }
-                }
-                if ea.description.is_empty() {
-                    ea.description = eb.description.clone();
-                }
-                if ea.icon.is_empty() {
-                    ea.icon = eb.icon.clone();
-                }
-                if ea.icongray.is_empty() {
-                    ea.icongray = eb.icongray.clone();
-                }
-            }
-        }
-        return out;
-    }
-
-    if !schema_b.is_empty() {
-        return schema_b;
-    }
-
-    fetch_global_names(appid, api_key)
-}
-
-/// Old Steam API schema responses point icons at
-/// `https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/<app>/<file>`,
-/// which now returns 404. The same file is served by the current asset CDN at
-/// `https://shared.fastly.steamstatic.com/community_assets/images/apps/<app>/<file>`.
-fn rewrite_legacy_icon_url(url: &str) -> Option<String> {
-    const LEGACY: &str = "/steamcommunity/public/images/apps/";
-    const CURRENT: &str = "/community_assets/images/apps/";
-    let rest = if let Some(pos) = url.find(LEGACY) {
-        &url[pos + LEGACY.len()..]
-    } else if let Some(pos) = url.find(CURRENT) {
-        &url[pos + CURRENT.len()..]
-    } else {
-        return None;
-    };
-    let path = rest.split(['?', '#']).next().unwrap_or(rest).trim_matches('/');
-    if path.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "https://shared.fastly.steamstatic.com/community_assets/images/apps/{}",
-        path
-    ))
-}
-
-fn icon_url_candidates(url: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(new_url) = rewrite_legacy_icon_url(url) {
-        if !out.contains(&new_url) {
-            out.push(new_url.clone());
-        }
-        // Mirror host in case one of the two Steamstatic CDNs is blocked.
-        let alt = if let Some(rest) = new_url.strip_prefix("https://shared.fastly.steamstatic.com")
-        {
-            format!("https://shared.akamai.steamstatic.com{}", rest)
-        } else if let Some(rest) = new_url.strip_prefix("https://shared.akamai.steamstatic.com") {
-            format!("https://shared.fastly.steamstatic.com{}", rest)
-        } else {
-            String::new()
-        };
-        if !alt.is_empty() && !out.contains(&alt) {
-            out.push(alt);
-        }
-    }
-    if !out.iter().any(|u| u == url) {
-        out.push(url.to_string());
-    }
-    out
-}
-
-fn looks_like_image(data: &[u8]) -> bool {
-    if data.is_empty() {
-        return false;
-    }
-    // Reject HTML error pages that some CDN edges return with HTTP 200.
-    if data[0] == b'<' {
-        return false;
-    }
-    data.starts_with(&[0xFF, 0xD8]) // JPEG
-        || data.starts_with(&[0x89, b'P', b'N', b'G']) // PNG
-        || data.starts_with(b"GIF8")
-        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
-}
-
-fn existing_image_is_valid(path: &Path) -> bool {
-    match fs::read(path) {
-        Ok(data) => looks_like_image(&data),
-        Err(_) => false,
-    }
-}
-
-pub fn download_achievement_images<F>(
-    schema: &mut [Achievement],
-    images_dir: &Path,
-    mut log: F,
-) where
-    F: FnMut(String),
-{
-    if let Err(e) = fs::create_dir_all(images_dir) {
-        log(format!("  [img] cannot create images folder: {}", e));
-        return;
-    }
-    let total = schema.len();
-    let mut done = 0usize;
-    let mut errors = 0usize;
-    for entry in schema.iter_mut() {
-        let api_name = entry.name.trim().to_string();
-        if api_name.is_empty() {
-            continue;
-        }
-        for (field, suffix) in [("icon", ""), ("icongray", "_gray")] {
-            let url = match field {
-                "icon" => entry.icon.clone(),
-                _ => entry.icongray.clone(),
-            };
-            if url.is_empty() || !url.starts_with("http") {
-                continue;
-            }
-            let ext = if url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&url)
-                .to_lowercase()
-                .ends_with(".png")
-            {
-                ".png"
-            } else {
-                ".jpg"
-            };
-            let filename = format!("{}{}{}", api_name, suffix, ext);
-            let local_abs = images_dir.join(&filename);
-            // Relative to steam_settings/; the original uses os.path.join on Windows.
-            let local_rel = format!("images\\{}", filename);
-            if local_abs.is_file() && !existing_image_is_valid(&local_abs) {
-                // A previous failed/HTML download left a broken file behind.
-                let _ = fs::remove_file(&local_abs);
-            }
-            if !local_abs.is_file() {
-                let mut downloaded: Option<Vec<u8>> = None;
-                let mut last_err = String::new();
-                for candidate in icon_url_candidates(&url) {
-                    match http_get(&candidate) {
-                        Ok(data) if looks_like_image(&data) => {
-                            downloaded = Some(data);
-                            break;
-                        }
-                        Ok(_) => {
-                            last_err = format!("{}: not an image", candidate);
-                        }
-                        Err(e) => {
-                            last_err = format!("{}: {}", candidate, e);
-                        }
-                    }
-                }
-                match downloaded {
-                    Some(data) => {
-                        if let Err(e) = fs::write(&local_abs, data) {
-                            errors += 1;
-                            log(format!("  [img] failed {}: {}", filename, e));
-                            continue;
-                        }
-                    }
-                    None => {
-                        errors += 1;
-                        if last_err.is_empty() {
-                            last_err = format!("{}: download failed", url);
-                        }
-                        log(format!("  [img] failed {}: {}", filename, last_err));
-                        continue;
-                    }
-                }
-            }
-            match field {
-                "icon" => entry.icon = local_rel,
-                _ => entry.icongray = local_rel,
-            }
-        }
-        done += 1;
-        if done % 10 == 0 {
-            log(format!("  [img] {}/{} icons downloaded...", done, total));
-        }
-    }
-    log(format!(
-        "  [img] done - {} processed, {} errors",
-        done, errors
-    ));
-}
-
-pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    http_get(url)
 }

@@ -2,6 +2,7 @@
 name = "gbe_fork_autopatcher"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
 description = "Windows GUI tool that patches Steam games with the gbe_fork Steam emulator"
 license = "MIT"
 
@@ -23,7 +24,18 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+correctness = "deny"
+suspicious = "warn"
+style = "warn"
+complexity = "warn"
+perf = "warn"
+
 [profile.release]
 opt-level = 2
 lto = "thin"
 codegen-units = 1
+strip = "symbols"

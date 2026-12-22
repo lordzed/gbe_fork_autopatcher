@@ -1,6 +1,22 @@
 stages:
+  - check
   - build
   - release
+
+check:
+  stage: check
+  image: rust:bookworm
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64
+    - rustup component add rustfmt clippy
+    - rustup target add x86_64-pc-windows-gnu
+  script:
+    - cargo fmt --all -- --check
+    - cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
 build-windows:
   stage: build

@@ -111,7 +111,9 @@ pub fn scan_games(library_path: &Path) -> Vec<Game> {
             continue;
         }
         let folder_name = entry.file_name().to_string_lossy().to_string();
-        let Some(scan) = find_dll_in_tree(&game_folder) else { continue };
+        let Some(scan) = find_dll_in_tree(&game_folder) else {
+            continue;
+        };
 
         let key = folder_name.to_lowercase();
         let (appid_from_acf, acf_name) = acf_map
@@ -200,10 +202,7 @@ mod tests {
     fn library_path_normalization() {
         let steamapps = Path::new(r"F:\SteamLibrary\steamapps");
         if steamapps.join("common").is_dir() {
-            assert_eq!(
-                normalize_library_path(steamapps),
-                steamapps.join("common")
-            );
+            assert_eq!(normalize_library_path(steamapps), steamapps.join("common"));
             assert_eq!(
                 normalize_library_path(Path::new(r"F:\SteamLibrary")),
                 steamapps.join("common")

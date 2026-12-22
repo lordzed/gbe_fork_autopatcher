@@ -19,13 +19,27 @@ pub struct Game {
     pub steam_fetched: bool,
 }
 
+/// Severity/category of a line in the UI log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Ok,
+    Err,
+    Warn,
+    Act,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Achievement {
+    // Kept defaulted so one entry without a name cannot fail the whole file.
+    #[serde(default)]
     pub name: String,
-    #[serde(rename = "displayName", default)]
+    #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub description: String,
+    /// gbe_fork stores this as "0"/"1"; keep the wire format as a string.
     #[serde(default)]
     pub hidden: String,
     #[serde(default)]
